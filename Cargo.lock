@@ -8507,6 +8507,7 @@ dependencies = [
 name = "shellrs-monitor"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "tempfile",
 ]
 
@@ -8522,6 +8523,7 @@ dependencies = [
  "dunce",
  "encoding_rs",
  "futures",
+ "getrandom 0.4.3",
  "hmac 0.13.0",
  "libc",
  "russh",
@@ -8553,6 +8555,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.0",
+ "shellrs-monitor",
  "tempfile",
  "unicode-normalization",
  "zeroize",

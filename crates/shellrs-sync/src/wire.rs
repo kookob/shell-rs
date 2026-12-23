@@ -8,6 +8,9 @@
 
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
+/// What a host's `history_file` may hold: the rule is the history reading's,
+/// whose command it goes into.
+pub use shellrs_monitor::history::is_history_file;
 
 use crate::record::Map;
 use crate::secret::{self, EndpointSecret, Secret, endpoint_secret_id};
@@ -170,6 +173,11 @@ pub struct HostData {
     /// ShellRS 0.1.24: a copy an older version wrote has none, which reads
     /// as `None`, and an older version keeps it as it is.
     pub idle_keepalive: Option<IdleKeepaliveData>,
+    /// Whether an SSH host's terminal asks its server to forward X11 (启用
+    /// X11 转发). It came after ShellRS 0.1.25: a copy an older version
+    /// wrote has none, which reads as `false`, and an older version keeps
+    /// it as it is.
+    pub x11_forwarding: bool,
 }
 
 /// What a host's terminal sends once nothing has been typed into it for
@@ -201,25 +209,6 @@ impl IdleSend {
             Self::Command(_) => "command",
         }
     }
-}
-
-/// A history file 历史命令 may be told to read: `~/` and a path in the
-/// login's home folder, or a path from `/`; letters, digits, `.`, `_`, `-`
-/// and `/` only, no part empty, `.` or `..`, at most 255 bytes. Every file
-/// the app looks for is one (`~/.zsh_history`,
-/// `~/.local/share/fish/fish_history`), and none says anything to the
-/// shell on the host that the app's command runs in.
-pub fn is_history_file(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix('/')) else {
-        return false;
-    };
-    path.len() <= 255
-        && rest
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/'))
-        && rest
-            .split('/')
-            .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
 /// One of a Telnet host's login rules: once `expect` shows (any text, of
@@ -669,6 +658,8 @@ fn parse_host(key: &RecordKey, r: &Reader) -> Result<HostData, String> {
         Charset::Utf8,
     )?;
     let idle_keepalive = r.later(parse_idle_keepalive, "idle_keepalive", None)?;
+    let x11_forwarding = r.later(|r| r.flag("x11_forwarding"), "x11_forwarding", false)?
+        && protocol == Protocol::Ssh;
     let route = match r.string("route")?.as_str() {
         "direct" => Route::Direct,
         "jump" => {
@@ -727,6 +718,7 @@ fn parse_host(key: &RecordKey, r: &Reader) -> Result<HostData, String> {
         history_file,
         charset,
         idle_keepalive,
+        x11_forwarding,
     })
 }
 
@@ -865,6 +857,7 @@ fn known_fields(kind: &Kind) -> &'static [&'static str] {
             "history_file",
             "charset",
             "idle_keepalive",
+            "x11_forwarding",
         ],
         Kind::Bookmark => &["host", "path", "sort_order"],
         Kind::Forward => &[
@@ -1010,6 +1003,7 @@ fn fields(data: &RecordData) -> Vec<(&'static str, Value)> {
                     None => Value::Null,
                 },
             ));
+            out.push(("x11_forwarding", json!(host.x11_forwarding)));
             out
         }
         RecordData::Bookmark(bookmark) => vec![
@@ -1234,6 +1228,7 @@ pub(crate) mod tests {
             history_file: None,
             charset: Charset::Utf8,
             idle_keepalive: None,
+            x11_forwarding: false,
         }
     }
 
@@ -1470,6 +1465,7 @@ pub(crate) mod tests {
             minutes: 10,
             send: IdleSend::Command(" uptime".into()),
         });
+        host.x11_forwarding = true;
         let provider = AiProviderData {
             name: "DeepSeek".into(),
             protocol: AiProtocol::OpenAi,
@@ -1552,7 +1548,8 @@ pub(crate) mod tests {
                 "route": "direct", "notes": "", "totp": null, "login_commands": "",
                 "legacy_algorithms": false, "login_rules": [], "backspace": "delete",
                 "shell_only": false, "line_delay_ms": 0, "character_delay_ms": 0,
-                "history_file": null, "charset": "utf-8", "idle_keepalive": null
+                "history_file": null, "charset": "utf-8", "idle_keepalive": null,
+                "x11_forwarding": false
             })
         );
     }
@@ -1928,6 +1925,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_ssh_host_may_forward_x11() {
+        let key = RecordKey::new(Kind::Host, "h9");
+        let forwarding = HostData {
+            x11_forwarding: true,
+            ..ssh_host("web")
+        };
+        let written = write_into(&RecordData::Host(forwarding.clone()), None);
+        assert_eq!(written["x11_forwarding"], json!(true));
+        assert_eq!(parse(&key, &written), Ok(RecordData::Host(forwarding)));
+        // An older copy has none; a Telnet host never.
+        let mut old = written.clone();
+        old.remove("x11_forwarding");
+        assert_eq!(parse(&key, &old), Ok(RecordData::Host(ssh_host("web"))));
+        let mut telnet = write_into(&RecordData::Host(enabling_switch()), None);
+        telnet.insert("x11_forwarding".into(), json!(true));
+        let Ok(RecordData::Host(telnet)) = parse(&key, &telnet) else {
+            panic!("a Telnet host forwarding X11 is damaged");
+        };
+        assert!(!telnet.x11_forwarding);
+        let mut wrong = written;
+        wrong.insert("x11_forwarding".into(), json!("yes"));
+        assert!(parse(&key, &wrong).is_err());
+    }
+
+    #[test]
     fn a_host_says_what_backspace_sends() {
         let key = RecordKey::new(Kind::Host, "h9");
         let sending = HostData {
@@ -2095,43 +2117,6 @@ pub(crate) mod tests {
             fields.insert("idle_keepalive".into(), wrong.clone());
             assert!(parse(&key, &fields).is_err(), "{wrong}");
         }
-    }
-
-    #[test]
-    fn a_history_file_says_nothing_to_a_shell() {
-        for path in [
-            "~/.bash_history",
-            "~/.zsh_history",
-            "~/.config/zsh/.zsh_history",
-            "~/.local/share/fish/fish_history",
-            "/var/lib/me/.histfile",
-        ] {
-            assert!(is_history_file(path), "{path}");
-        }
-        for path in [
-            "",
-            "~",
-            "~/",
-            "/",
-            ".zsh_history",
-            "~me/.zsh_history",
-            "~/./.zsh_history",
-            "~/a/../.zsh_history",
-            "~//.zsh_history",
-            "~/.zsh_history/",
-            "~/a b",
-            "~/a'b",
-            "~/a\"b",
-            "~/$HOME",
-            "~/`id`",
-            "~/a\\b",
-            "~/a!b",
-            "~/历史",
-        ] {
-            assert!(!is_history_file(path), "{path}");
-        }
-        assert!(is_history_file(&format!("~/{}", "a".repeat(253))));
-        assert!(!is_history_file(&format!("~/{}", "a".repeat(254))));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! What the unit tests share: starting processes without upsetting the
 //! tests that need a closed socket to stay closed.
 
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
@@ -99,6 +100,7 @@ pub fn pty(argv: &[&str]) -> Pty {
 }
 
 /// Whether this machine's `sh` reads `script` without a syntax error.
+#[cfg(unix)]
 pub fn sh_accepts(script: &str) -> bool {
     let mut command = Command::new("sh");
     command.args(["-n", "-c", script]);

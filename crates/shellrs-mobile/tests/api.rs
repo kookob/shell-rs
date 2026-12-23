@@ -8,13 +8,27 @@ use std::time::Duration;
 
 use shellrs_hosts as hosts;
 use shellrs_mobile::{
-    ConnectError, Connection, ConnectionEvent, Core, CoreConfig, CoreError, CredentialDraft,
-    CredentialKind, Dependents, EntryKind, FailureLink, GroupDraft, HostAuth, HostDraft,
-    HostProblem, HostProtocol, HostRoute, HostStore, IoKind, KeyAlgorithm, KeyChange, KeyProblem,
-    Keychain, KeychainError, Login, LoginMethod, ProcessState, PromptKind, PromptReply, Route,
-    SavedSecret, SecretChange, SecretProblem, SecretRef, SftpEvent, SshError, StatusOutcome,
-    StatusParts, StatusReader, StoreError, StoreEvent, StoreFailure, TerminalEvent,
-    TerminalOptions, TransferPhase, TreeDrop, TreeNode, account_for, check_private_key,
+    ConnectError, Connection, ConnectionEvent, ConnectionsReading, ContainerCommand, Core,
+    CoreConfig, CoreError, CredentialDraft, CredentialKind, Dependents, DockerBody, DockerField,
+    DockerLabel, DockerObject, DockerReading, DockerRefusal, DockerRow, DockerSection, DockerUsage,
+    DockerValue, EntryKind, FailureLink, GpuError, GpuHealth, GroupDraft, HistoryEntry,
+    HistoryFile, HistoryReading, HistoryShell, HostAuth, HostDraft, HostProblem, HostProtocol,
+    HostRefusal, HostRoute, HostStore, IoKind, KeyAlgorithm, KeyChange, KeyProblem, Keychain,
+    KeychainError, LoadLevel, Login, LoginMethod, ProcessReader, ProcessReading, ProcessState,
+    PromptKind, PromptReply, Route, SavedSecret, SecretChange, SecretProblem, SecretRef,
+    ServiceCommand, ServiceKind, ServiceReading, ServiceState, SftpEvent, SnippetCategoryDraft,
+    SnippetDraft, SocketOwners, SocketRole, SocketState, SshError, StatusOutcome, StatusParts,
+    StatusReader, StoreError, StoreEvent, StoreFailure, TerminalEvent, TerminalOptions,
+    TmuxReading, TmuxSession, TransferPhase, TreeDrop, TreeNode, account_for, check_private_key,
+    command_line_command, connections_command, connections_limit, docker_command,
+    docker_control_command, docker_inspect_command, docker_logs_command, docker_patience_seconds,
+    docker_refusal, docker_remove_command, end_process_command, end_process_refusal, gpu_command,
+    history_command, is_tmux_name, parse_command_line, parse_connections, parse_docker,
+    parse_docker_details, parse_gpu, parse_history, parse_service_status, parse_services,
+    parse_tmux, processes_command, service_control_command, service_log_command, service_refusal,
+    service_status_command, services_command, tmux_attach_typed, tmux_command, tmux_detach_command,
+    tmux_kill_command, tmux_new_command, tmux_new_typed, tmux_refusal, tmux_rename_command,
+    tmux_switch_command,
 };
 use shellrs_ssh::testing::{TEST_PASSWORD, TEST_USER, TestServer, closed_port, has_sftp_server};
 use shellrs_ssh::{PROBE_COMMAND, WINDOWS_PROBE_COMMAND};
@@ -340,7 +354,9 @@ async fn commands_run_beside_and_the_connection_answers_a_check() {
 
     let output = soon(connection.exec("uptime".into())).await.unwrap();
     assert_eq!(output.stdout, b"uptime\n");
-    assert_eq!(server.seen().commands, ["uptime"]);
+    let slow = soon(connection.exec_within("docker stop web".into(), 120)).await;
+    assert_eq!(slow.unwrap().stdout, b"docker stop web\n");
+    assert_eq!(server.seen().commands, ["uptime", "docker stop web"]);
     soon(connection.check_alive()).await.unwrap();
 
     connection.disconnect();
@@ -1280,4 +1296,632 @@ fn status_says_when_a_host_is_not_linux() {
         }
     );
     assert_eq!(reader.status().snapshot, None);
+}
+
+fn snippet(name: &str, command: &str, category: Option<u64>) -> SnippetDraft {
+    SnippetDraft {
+        name: name.into(),
+        command: command.into(),
+        category,
+        run_on_click: false,
+    }
+}
+
+fn category(name: &str, parent: Option<u64>) -> SnippetCategoryDraft {
+    SnippetCategoryDraft {
+        name: name.into(),
+        parent,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn snippets_are_kept_and_checked_as_the_desktop_keeps_them() {
+    let data = tempfile::tempdir().unwrap();
+    let keychain = Arc::new(TestKeychain::default());
+    let core = core_with(data.path(), &keychain);
+    let store = core.store();
+
+    let ops = store
+        .add_snippet_category(category(" 运维 ", None))
+        .unwrap();
+    let docker = store
+        .add_snippet_category(category("Docker", Some(ops)))
+        .unwrap();
+    let web = store.add_snippet_category(category("Web", None)).unwrap();
+    assert_eq!(
+        event(&store, |event| matches!(event, StoreEvent::Changed)).await,
+        StoreEvent::Changed
+    );
+    // The tree's order: each category followed by those in it, a new one
+    // last beside the others.
+    let tree: Vec<_> = store
+        .snippet_categories()
+        .into_iter()
+        .map(|category| (category.name, category.parent))
+        .collect();
+    assert_eq!(
+        tree,
+        [
+            ("运维".into(), None),
+            ("Docker".into(), Some(ops)),
+            ("Web".into(), None),
+        ]
+    );
+
+    let ps = store
+        .add_snippet(SnippetDraft {
+            run_on_click: true,
+            ..snippet(" 容器 ", "\n\ndocker ps -a  \n", Some(docker))
+        })
+        .unwrap();
+    let logs = store
+        .add_snippet(snippet("日志", "for f in *.log\ndo tail -1 $f\ndone", None))
+        .unwrap();
+    let saved = store.snippet(ps).unwrap();
+    // Tidied as the desktop's form tidies it.
+    assert_eq!(
+        (
+            saved.name.as_str(),
+            saved.command.as_str(),
+            saved.run_on_click
+        ),
+        ("容器", "docker ps -a", true)
+    );
+    assert_eq!(
+        store.snippet(logs).unwrap().command,
+        "for f in *.log\ndo tail -1 $f\ndone"
+    );
+    let listed: Vec<_> = store.snippets().into_iter().map(|s| s.id).collect();
+    assert_eq!(listed, [logs, ps], "the top's first");
+
+    // What the forms are told, nothing changed.
+    let wrong = [
+        (snippet(" ", "ls", None), StoreError::SnippetName),
+        (snippet("ls", " \n ", None), StoreError::SnippetCommand),
+        (
+            snippet("ls", "ls", Some(99)),
+            StoreError::SnippetCategoryNotFound,
+        ),
+    ];
+    for (draft, error) in wrong {
+        assert_eq!(store.add_snippet(draft.clone()).unwrap_err(), error);
+        assert_eq!(store.update_snippet(logs, draft).unwrap_err(), error);
+    }
+    assert_eq!(
+        store.update_snippet(99, snippet("ls", "ls", None)),
+        Err(StoreError::NotFound)
+    );
+    assert_eq!(
+        store.add_snippet_category(category("", None)),
+        Err(StoreError::SnippetCategoryName)
+    );
+    assert_eq!(
+        store.add_snippet_category(category("Docker", Some(ops))),
+        Err(StoreError::SnippetCategoryNameTaken)
+    );
+    assert_eq!(
+        store.update_snippet_category(web, category("运维", None)),
+        Err(StoreError::SnippetCategoryNameTaken)
+    );
+    assert_eq!(
+        store.update_snippet_category(ops, category("运维", Some(docker))),
+        Err(StoreError::SnippetCategoryIntoItself)
+    );
+    assert_eq!(
+        store.add_snippet_category(category("x", Some(99))),
+        Err(StoreError::SnippetCategoryNotFound)
+    );
+    assert_eq!(store.snippets().len(), 2);
+    assert_eq!(store.snippet_categories().len(), 3);
+
+    // Moved to another category; the same name in another is fine.
+    store
+        .update_snippet(ps, snippet("容器", "docker ps", Some(web)))
+        .unwrap();
+    store
+        .add_snippet_category(category("Docker", Some(web)))
+        .unwrap();
+    assert_eq!(store.snippet(ps).unwrap().category, Some(web));
+    assert!(!store.snippet(ps).unwrap().run_on_click);
+
+    // All of it there when the app starts again: the desktop's database.
+    drop(store);
+    drop(core);
+    let core = core_with(data.path(), &keychain);
+    let store = core.store();
+    assert_eq!(store.snippet(ps).unwrap().command, "docker ps");
+    assert_eq!(store.snippet_categories().len(), 4);
+
+    // Deleting a category takes the categories and snippets in it along.
+    assert_eq!(store.snippets_in_category(web), 1);
+    assert_eq!(store.snippets_in_category(ops), 0);
+    store.delete_snippet_category(web).unwrap();
+    assert_eq!(store.snippet(ps), None);
+    assert_eq!(store.snippet_categories().len(), 2);
+    store.delete_snippet(logs).unwrap();
+    assert_eq!(store.delete_snippet(logs), Err(StoreError::NotFound));
+    assert!(store.snippets().is_empty());
+}
+
+/// What the history command prints for a bash history with times.
+const HISTORY: &str = "@@found\nbash /root/.bash_history\nzsh /root/.zsh_history\n\
+    @@shell\nbash\n@@home\n/root\n@@file\n/root/.bash_history\n@@size\n64\n@@history\n\
+    #1727846400\nls -l\n#1727846460\ngit status\n#1727846520\nls -l\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_reads_a_host_over_its_connection_and_keeps_the_file_picked() {
+    let data = tempfile::tempdir().unwrap();
+    let server = TestServer::start(data.path().into()).await.unwrap();
+    let core = core(data.path(), server.port, Some(TEST_PASSWORD));
+    let connection = connected(&core, server.port).await;
+
+    let command = history_command(None);
+    server.reply(&command, HISTORY);
+    let output = soon(connection.exec(command)).await.unwrap();
+    assert_eq!(
+        parse_history(output.stdout),
+        HistoryReading::History {
+            shell: HistoryShell::Bash,
+            file: "~/.bash_history".into(),
+            found: vec![
+                HistoryFile {
+                    shell: HistoryShell::Bash,
+                    file: "~/.bash_history".into(),
+                },
+                HistoryFile {
+                    shell: HistoryShell::Zsh,
+                    file: "~/.zsh_history".into(),
+                },
+            ],
+            entries: vec![
+                HistoryEntry {
+                    command: "ls -l".into(),
+                    last_run: Some(1727846520),
+                    runs: 2,
+                },
+                HistoryEntry {
+                    command: "git status".into(),
+                    last_run: Some(1727846460),
+                    runs: 1,
+                },
+            ],
+            truncated: false,
+        }
+    );
+    assert_eq!(
+        parse_history(b"@@found\n@@missing\n".to_vec()),
+        HistoryReading::Missing
+    );
+    assert_eq!(parse_history(Vec::new()), HistoryReading::Unsupported);
+    // A file that would say something to the shell does not go in.
+    assert_eq!(
+        history_command(Some("~/`id`".into())),
+        history_command(None)
+    );
+    assert!(history_command(Some("~/.zsh_history".into())).contains("$HOME/.zsh_history"));
+
+    let store = core.store();
+    let id = soon(store.add_host(
+        host("web", "10.0.0.9"),
+        SecretChange::Keep,
+        SecretChange::Keep,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(store.history_file(id), None);
+    store
+        .set_history_file(id, Some("~/.zsh_history".into()))
+        .unwrap();
+    assert_eq!(store.history_file(id).as_deref(), Some("~/.zsh_history"));
+    assert_eq!(
+        store.set_history_file(id, Some("~/a;reboot".into())),
+        Err(StoreError::HistoryFile)
+    );
+    assert_eq!(store.set_history_file(99, None), Err(StoreError::NotFound));
+    let telnet = soon(store.add_host(
+        HostDraft {
+            protocol: HostProtocol::Telnet {
+                user_prompt: String::new(),
+                password_prompt: String::new(),
+            },
+            ..host("switch", "10.0.0.10")
+        },
+        SecretChange::Keep,
+        SecretChange::Keep,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(
+        store.set_history_file(telnet, Some("~/.bash_history".into())),
+        Err(StoreError::NotSsh)
+    );
+    // Back to the one the app finds.
+    store.set_history_file(id, None).unwrap();
+    assert_eq!(store.history_file(id), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tmux_reads_a_host_over_its_connection_and_says_why_it_did_not() {
+    let data = tempfile::tempdir().unwrap();
+    let server = TestServer::start(data.path().into()).await.unwrap();
+    let core = core(data.path(), server.port, Some(TEST_PASSWORD));
+    let connection = connected(&core, server.port).await;
+
+    server.reply(
+        &tmux_command(),
+        "@@version\ntmux 3.4\n@@tty\npts/3\n@@clients\n/dev/pts/3 $1\n@@sessions\n\
+         $1:1:2:train:/root\n$2:0:1:my job:/srv\n@@status 0\n",
+    );
+    let output = soon(connection.exec(tmux_command())).await.unwrap();
+    let TmuxReading::Sessions {
+        version,
+        sessions,
+        current,
+        client,
+    } = parse_tmux(output.stdout)
+    else {
+        panic!("no sessions");
+    };
+    assert_eq!(version, "tmux 3.4");
+    assert_eq!(current.as_deref(), Some("$1"));
+    assert_eq!(client.as_deref(), Some("/dev/pts/3"));
+    assert_eq!(
+        sessions[0],
+        TmuxSession {
+            id: "$1".into(),
+            name: "train".into(),
+            attached: 1,
+            windows: 2,
+            path: "/root".into(),
+        }
+    );
+    assert_eq!(
+        tmux_attach_typed(sessions[0].clone()),
+        "tmux attach -t train"
+    );
+    assert_eq!(
+        tmux_attach_typed(sessions[1].clone()),
+        "tmux attach -t '$2'"
+    );
+
+    let client = client.unwrap();
+    for command in [
+        tmux_switch_command(client.clone(), "$2".into()),
+        tmux_new_command(None, client.clone()),
+        tmux_new_command(Some("build".into()), client.clone()),
+        tmux_detach_command(client),
+        tmux_rename_command("$2".into(), "job".into()),
+        tmux_kill_command("$2".into()),
+    ] {
+        assert!(command.unwrap().contains("echo @@status $?"));
+    }
+    // What would say something to the shell goes into no command.
+    assert_eq!(tmux_rename_command("$2".into(), "a;reboot".into()), None);
+    assert_eq!(tmux_new_typed(Some("a;reboot".into())), None);
+    assert_eq!(tmux_new_typed(None).as_deref(), Some("tmux new"));
+    assert!(is_tmux_name("训练-1".into()));
+    assert!(!is_tmux_name("a b".into()));
+
+    assert_eq!(tmux_refusal(b"@@status 0\n".to_vec()), None);
+    assert_eq!(
+        tmux_refusal(b"can't find session: $9\n@@status 1\n".to_vec()),
+        Some(HostRefusal::Said {
+            words: "can't find session: $9".into()
+        })
+    );
+    assert_eq!(parse_tmux(b"@@missing\n".to_vec()), TmuxReading::Missing);
+    assert_eq!(parse_tmux(Vec::new()), TmuxReading::Unsupported);
+}
+
+#[test]
+fn services_say_what_they_allow_and_how_they_are_now() {
+    let ServiceReading::Services {
+        version,
+        state,
+        services,
+    } = parse_services(
+        b"@@version\nsystemd 249 (249.11)\n@@state\ndegraded\n@@units\n\
+          Id=nginx.service\nDescription=Web\nActiveState=active\nUnitFileState=enabled\n\
+          FragmentPath=/etc/systemd/system/nginx.service\nLoadState=loaded\n"
+            .to_vec(),
+    )
+    else {
+        panic!("no services");
+    };
+    assert_eq!(version.as_deref(), Some("systemd 249"));
+    assert_eq!(state.as_deref(), Some("degraded"));
+    let nginx = &services[0];
+    assert!(nginx.custom);
+    assert_eq!(nginx.kind, ServiceKind::Running);
+    assert_eq!(
+        nginx.commands,
+        [ServiceCommand::Stop, ServiceCommand::Restart]
+    );
+    assert_eq!(nginx.boot_command, Some(ServiceCommand::Disable));
+
+    // It failed since the list was read.
+    let status = parse_service_status(
+        nginx.clone(),
+        b"Id=nginx.service\nLoadState=loaded\nActiveState=failed\nSubState=failed\n\
+          UnitFileState=disabled\nMainPID=0\nExecMainStatus=1\n"
+            .to_vec(),
+    )
+    .unwrap();
+    assert_eq!(status.service.state, ServiceState::Failed);
+    assert_eq!(status.service.commands, [ServiceCommand::Start]);
+    assert_eq!(status.service.boot_command, Some(ServiceCommand::Enable));
+    assert_eq!(status.service.description, "Web");
+    assert!(status.service.custom);
+    assert_eq!((status.main_pid, status.exit_status), (None, Some(1)));
+
+    assert_eq!(
+        parse_services(b"@@unsupported\nLinux\n".to_vec()),
+        ServiceReading::Unsupported {
+            system: Some("Linux".into())
+        }
+    );
+    assert!(services_command().contains("systemctl show"));
+    for command in [
+        service_control_command("nginx.service".into(), ServiceCommand::Restart),
+        service_status_command("nginx.service".into()),
+        service_log_command("nginx.service".into()),
+    ] {
+        assert!(command.unwrap().contains("nginx.service"));
+    }
+    assert_eq!(service_log_command("$(reboot).service".into()), None);
+    assert_eq!(
+        service_refusal(b"sudo: a password is required\n@@status 1\n".to_vec()),
+        Some(HostRefusal::NeedsRoot)
+    );
+}
+
+#[test]
+fn processes_have_shares_of_the_cpu_from_the_second_reading_and_details() {
+    let reading = |uptime: &str, ticks: u32| {
+        format!(
+            "@@uptime\n{uptime} 1.0\n@@memory\n2000000\n@@clock\n100\n@@page\n4096\n\
+             @@users\n0 root\n@@processes\n\
+             0 1 (systemd) S 0 1 1 0 -1 4194560 0 0 0 0 150 80 0 0 20 0 1 0 5 1000 3000 0\n\
+             0 70 (node) R 1 70 70 0 -1 4194560 0 0 0 0 {ticks} 0 0 0 20 0 11 0 9000 1000 25 0\n"
+        )
+        .into_bytes()
+    };
+    let reader = ProcessReader::new();
+    let ProcessReading::Processes { processes, .. } = reader.read(reading("1000.0", 100), 5_000)
+    else {
+        panic!("no processes");
+    };
+    assert_eq!(processes[1].cpu, None);
+    let ProcessReading::Processes {
+        processes,
+        truncated,
+    } = reader.read(reading("1010.0", 600), 5_010)
+    else {
+        panic!("no processes");
+    };
+    assert!(!truncated);
+    assert_eq!(processes[1].cpu, Some(50.));
+    assert_eq!(processes[1].state, ProcessState::Running);
+
+    let node = reader.details(70).unwrap();
+    assert_eq!(node.process, processes[1]);
+    assert_eq!(
+        (node.parent, node.parent_name.as_deref()),
+        (Some(1), Some("systemd"))
+    );
+    assert_eq!((node.threads, node.cpu_seconds), (11, 6));
+    assert_eq!((node.started, node.running_seconds), (4_090, 920));
+    let first = reader.details(1).unwrap();
+    assert_eq!(
+        (first.parent, first.children, first.descendants),
+        (None, 1, 1)
+    );
+    assert_eq!(reader.details(99), None);
+
+    assert_eq!(
+        reader.read(b"@@unsupported\nDarwin\n".to_vec(), 0),
+        ProcessReading::Unsupported {
+            system: Some("Darwin".into())
+        }
+    );
+    assert!(processes_command().contains("/proc/uptime"));
+    assert!(command_line_command(70).contains("/proc/70/cmdline"));
+    assert_eq!(
+        parse_command_line(b"node\0app.js\0".to_vec()).as_deref(),
+        Some("node app.js")
+    );
+    assert!(end_process_command(70, true).contains("kill -KILL 70"));
+    assert_eq!(
+        end_process_refusal(b"kill: Operation not permitted\n@@status 1\n".to_vec()),
+        Some(HostRefusal::NotPermitted)
+    );
+}
+
+#[test]
+fn docker_lists_what_a_host_has_and_what_can_go() {
+    let DockerReading::Engine {
+        version,
+        projects,
+        standalone,
+        volumes,
+        images,
+        networks,
+        ..
+    } = parse_docker(
+        br#"@@version
+26.0.0
+@@compose
+@@containers
+{"ID":"aaa111","Image":"php:5.6-fpm","Labels":"com.docker.compose.project=php-56","Mounts":"www","Names":"php56","Networks":"php-56_default","Ports":"0.0.0.0:56000->9000/tcp","State":"running"}
+{"ID":"bbb222","Image":"hello-world","Labels":"","Names":"tesla","Networks":"bridge","State":"exited"}
+@@volumes
+{"Driver":"local","Mountpoint":"/var/lib/docker/volumes/www/_data","Name":"www"}
+@@images
+{"ID":"0f0f0f0f0f0f","Repository":"<none>","Size":"187MB","Tag":"<none>"}
+@@networks
+{"Driver":"bridge","ID":"n1","Name":"bridge","Scope":"local"}
+{"Driver":"bridge","ID":"n2","Name":"php-56_default","Scope":"local"}
+"#
+        .to_vec(),
+    )
+    else {
+        panic!("no engine");
+    };
+    assert_eq!(version.as_deref(), Some("26.0.0"));
+    assert_eq!(
+        (projects[0].name.as_str(), projects[0].running),
+        ("php-56", 1)
+    );
+    assert!(projects[0].unfolded_at_first && projects[0].containers[0].up);
+    assert_eq!(projects[0].containers[0].ports, "56000→9000/tcp");
+    assert_eq!(standalone[0].name, "tesla");
+    assert!(!standalone[0].up);
+    assert_eq!(volumes[0].usage, DockerUsage::InUse);
+    assert_eq!(volumes[0].used_by, ["php56"]);
+    assert_eq!(
+        (&images[0].name, images[0].usage),
+        (&None, DockerUsage::Unused)
+    );
+    assert_eq!(networks[0].usage, DockerUsage::Builtin);
+    assert_eq!(networks[1].usage, DockerUsage::Containers { count: 1 });
+
+    let details = parse_docker_details(
+        DockerObject::Volume,
+        br#"[{"Name":"www","Driver":"local"}]"#.to_vec(),
+        volumes[0].used_by.clone(),
+    )
+    .unwrap();
+    assert_eq!(details[0].section, DockerSection::Basics);
+    let DockerBody::Rows { rows } = &details[0].body else {
+        panic!("no rows");
+    };
+    assert_eq!(
+        rows[0],
+        DockerRow {
+            label: DockerLabel::Field {
+                field: DockerField::Name
+            },
+            value: DockerValue::Text { text: "www".into() },
+        }
+    );
+    assert_eq!(
+        details[1].body,
+        DockerBody::Names {
+            names: vec!["php56".into()]
+        }
+    );
+    assert_eq!(
+        parse_docker_details(DockerObject::Volume, b"[]".to_vec(), Vec::new()),
+        None
+    );
+
+    assert_eq!(
+        parse_docker(b"@@version\nsudo: a password is required\n".to_vec()),
+        DockerReading::Unreachable {
+            why: DockerRefusal::NoPermission
+        }
+    );
+    assert_eq!(
+        parse_docker(b"@@missing\nLinux\n".to_vec()),
+        DockerReading::Missing
+    );
+    assert_eq!(parse_docker(Vec::new()), DockerReading::Unsupported);
+    assert!(docker_command().contains("docker"));
+    for command in [
+        docker_control_command(vec!["aaa111".into()], ContainerCommand::Stop),
+        docker_remove_command(DockerObject::Container, "aaa111".into()),
+        docker_inspect_command(DockerObject::Container, "aaa111".into()),
+        docker_logs_command("aaa111".into()),
+    ] {
+        assert!(command.unwrap().contains("\"aaa111\""));
+    }
+    assert_eq!(
+        (docker_patience_seconds(0), docker_patience_seconds(3)),
+        (30, 60)
+    );
+    assert_eq!(docker_logs_command("$(reboot)".into()), None);
+    assert_eq!(docker_refusal(b"aaa111\n@@status 0\n".to_vec()), None);
+    assert_eq!(
+        docker_refusal(b"Error response from daemon: volume is in use\n@@status 1\n".to_vec()),
+        Some(DockerRefusal::Said {
+            words: "volume is in use".into()
+        })
+    );
+}
+
+#[test]
+fn connections_say_who_holds_them() {
+    let ConnectionsReading::Sockets {
+        sockets,
+        total,
+        listening,
+        connected,
+        truncated,
+        owners,
+    } = parse_connections(
+        b"@@uid\n1000\n@@users\n0 root\n@@ss\n\
+          tcp ESTAB 0 0 10.0.0.5:22 203.0.113.7:51234 ino:5 sk:9 <->\n\
+          tcp LISTEN 0 4096 0.0.0.0:22 0.0.0.0:* users:((\"sshd\",pid=891,fd=3)) ino:4 sk:5 <->\n\
+          @@counts\n1 tcp LISTEN\n1 tcp ESTAB\n"
+            .to_vec(),
+    )
+    else {
+        panic!("no sockets");
+    };
+    assert_eq!((total, listening, connected, truncated), (2, 1, 1, false));
+    assert_eq!(owners, SocketOwners::Own);
+    let sshd = &sockets[0];
+    assert_eq!(sshd.state, SocketState::Listen);
+    assert_eq!(
+        (sshd.processes[0].name.as_str(), sshd.processes[0].pid),
+        ("sshd", 891)
+    );
+    assert_eq!(sshd.search, "tcp listen 0.0.0.0:22 0.0.0.0:* sshd 891 root");
+    assert_eq!(sockets[1].role, SocketRole::Inbound);
+    assert_eq!(sockets[1].state_name, "ESTABLISHED");
+    assert_eq!(
+        parse_connections(b"@@unsupported\nDarwin\n".to_vec()),
+        ConnectionsReading::Unsupported {
+            system: Some("Darwin".into())
+        }
+    );
+    assert!(connections_command().contains("ss -tuanpe"));
+    assert_eq!(connections_limit(), 3000);
+}
+
+#[test]
+fn gpus_come_with_what_computes_on_them() {
+    let reading = parse_gpu(
+        b"@@uptime\n3600.5\n@@nvidia\n\
+          0, GPU-aaa, NVIDIA H100, 00000000:1B:00.0, 550.54, P0, 97, 62668, 81559, 91, 512.3, 700.00, [N/A], 0\n\
+          @@status 0\n@@nvidia-apps\nGPU-aaa, 4242, 60000, /usr/bin/python3\n@@status 0\n"
+            .to_vec(),
+    )
+    .expect("a GPU");
+    assert_eq!(reading.uptime_seconds, Some(3600));
+    assert_eq!(reading.model.as_deref(), Some("NVIDIA H100"));
+    let gpu = &reading.devices[0];
+    assert_eq!((gpu.label.as_str(), gpu.utilization), ("GPU 0", Some(97.)));
+    // Hot is worrying, busy is not.
+    assert_eq!(gpu.heat, LoadLevel::Critical);
+    assert_eq!(gpu.health, GpuHealth::Ok);
+    assert!(gpu.shows_health);
+    assert_eq!(reading.summary.memory_total, Some(81_559 << 20));
+    let process = &reading.processes[0];
+    assert_eq!(process.device.as_deref(), Some("GPU 0"));
+    assert_eq!((process.pid, process.program.as_str()), (4242, "python3"));
+    assert!(!reading.timed_out);
+
+    // Stuck in the driver, and stopped.
+    let stuck = parse_gpu(b"@@nvidia\n\n@@status 124\n".to_vec()).expect("a tool");
+    assert!(stuck.timed_out);
+    assert_eq!(
+        stuck.errors,
+        [GpuError::TimedOut {
+            tool: "nvidia-smi".into(),
+            seconds: 3
+        }]
+    );
+    assert_eq!(parse_gpu(b"@@uptime\n3600.5\n".to_vec()), None);
+    assert!(gpu_command().contains("nvidia-smi"));
 }

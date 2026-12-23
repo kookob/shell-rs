@@ -13,9 +13,9 @@ use crate::terminal::{
     TerminalInteraction, is_font_installed,
 };
 
-use super::AppSettings;
 use super::app_theme::{ui_theme, ui_theme_name};
 use super::compact::CompactMode;
+use super::{AppSettings, TitleBarButtons};
 
 /// Bring the window in line with the settings: the theme chosen for the
 /// appearance, in the app and its terminals, and the terminals' background
@@ -32,8 +32,11 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
     let mode = settings.appearance.theme_mode(window.appearance());
     let chosen = settings.terminal_theme.theme(mode);
     let app = settings.terminal_theme.app_theme(mode);
-    if cx.theme().mode != mode || *cx.theme().theme_name() != ui_theme_name(app, cx) {
-        let config = ui_theme(app, cx);
+    // The editors' colors are the terminals' theme, whatever the app's
+    // (issue #231).
+    let code = chosen;
+    if cx.theme().mode != mode || *cx.theme().theme_name() != ui_theme_name(app, code, cx) {
+        let config = ui_theme(app, code, cx);
         let theme = Theme::global_mut(cx);
         match mode {
             ThemeMode::Light => theme.light_theme = config,
@@ -50,6 +53,12 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
     if cx.theme().font_size != font_size {
         Theme::global_mut(cx).font_size = font_size;
         Theme::sync_base(cx);
+        window.refresh();
+    }
+
+    // 标题栏功能: the title bar reads this global when it renders.
+    if cx.try_global::<TitleBarButtons>() != Some(&settings.title_bar) {
+        cx.set_global(settings.title_bar.clone());
         window.refresh();
     }
 

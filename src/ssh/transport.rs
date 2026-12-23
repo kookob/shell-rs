@@ -15,7 +15,7 @@ use crate::{
         BackgroundCommand, ExecChannelRequest, ExecRequest, RemoteTerminalTransportProvider,
         SftpChannel, SftpChannelRequest, SharedTerminalTransportFactory, TerminalSize,
         TerminalTransport, TerminalTransportCommand, TerminalTransportEvent,
-        TerminalTransportFactory,
+        TerminalTransportFactory, X11Status,
     },
 };
 use anyhow::{Result, anyhow, bail};
@@ -105,8 +105,11 @@ impl SshTerminalTransport {
         events: Sender<TerminalTransportEvent>,
     ) -> Result<()> {
         // Said in the terminal: down to the cause, which says what to fix.
-        let (handle, fingerprint) = match self.connector.connect(&self.config, broker.clone()).await
-        {
+        let connected = self
+            .connector
+            .connect_terminal(&self.config, broker.clone())
+            .await;
+        let (handle, fingerprint, x11) = match connected {
             Ok(connected) => connected,
             Err(error) => {
                 // The fix is a click away.
@@ -120,7 +123,7 @@ impl SshTerminalTransport {
         };
         let mut shutdown = broker.shutdown_receiver();
         let mut channel = tokio::select! {
-            result = open_shell(&handle, "xterm-256color", pty_size(initial_size)) => {
+            result = open_shell(&handle, "xterm-256color", pty_size(initial_size), x11.as_deref()) => {
                 result.map_err(|error| anyhow!(describe_error(&error)))?
             }
             _ = shutdown.changed() => bail!(describe_error(&ConnectError::Cancelled.into())),
@@ -129,6 +132,21 @@ impl SshTerminalTransport {
             .send(TerminalTransportEvent::Started)
             .await
             .map_err(|_| anyhow!(t!("ssh.terminal.tab_closed")))?;
+
+        // 启用 X11 转发, for the status bar: once the server took it (asked
+        // while the shell opened), and again as programs come and go.
+        let x11_display = x11
+            .as_ref()
+            .and_then(|x11| x11.display().map(str::to_owned));
+        let x11_status =
+            |programs: Option<usize>| Some(X11Status::new(x11_display.clone()?, programs?));
+        let mut carrying = x11.as_ref().map(|x11| x11.carrying());
+        if let Some(status) = carrying
+            .as_mut()
+            .and_then(|carrying| x11_status(*carrying.borrow_and_update()))
+        {
+            let _ = events.send(TerminalTransportEvent::X11(status)).await;
+        }
 
         // Ask what the host is running on a channel of its own, opened and
         // read by the loop below alongside the shell's output: a host that
@@ -275,6 +293,23 @@ impl SshTerminalTransport {
                 latency = async { ping.as_mut().expect("guarded").await }, if ping.is_some() => {
                     ping = None;
                     let _ = events.send(TerminalTransportEvent::Latency(latency)).await;
+                },
+                changed = async { carrying.as_mut().expect("guarded").changed().await },
+                    if carrying.is_some() =>
+                {
+                    let now = match changed {
+                        Ok(()) => carrying.as_mut().map(|carrying| *carrying.borrow_and_update()),
+                        Err(_) => None,
+                    };
+                    match now {
+                        Some(programs) => {
+                            if let Some(status) = x11_status(programs) {
+                                let _ = events.send(TerminalTransportEvent::X11(status)).await;
+                            }
+                        }
+                        // The forwarding is gone with the connection.
+                        None => carrying = None,
+                    }
                 },
                 message = channel.wait() => match message {
                     Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
@@ -1194,6 +1229,7 @@ mod tests {
                 TerminalTransportEvent::NeedsLegacyAlgorithms => panic!("old algorithms only"),
                 TerminalTransportEvent::HostOsDetected(_)
                 | TerminalTransportEvent::Latency(_)
+                | TerminalTransportEvent::X11(_)
                 | TerminalTransportEvent::WorkingDirectory(_)
                 | TerminalTransportEvent::Replay(_)
                 | TerminalTransportEvent::Output(_) => {}
@@ -1338,6 +1374,7 @@ mod tests {
                 TerminalTransportEvent::Started => started = true,
                 TerminalTransportEvent::HostOsDetected(_)
                 | TerminalTransportEvent::Latency(_)
+                | TerminalTransportEvent::X11(_)
                 | TerminalTransportEvent::WorkingDirectory(_)
                 | TerminalTransportEvent::Replay(_) => {}
                 TerminalTransportEvent::Output(bytes) => {

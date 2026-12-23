@@ -12,6 +12,9 @@ pub enum FakeBehavior {
     FailFirst,
     ReportsOs(HostOs),
     ReportsLatency(Latency),
+    /// Forwards X11 to this display, carrying this many programs, as a
+    /// connection whose server took `x11-req` (PR #235).
+    ReportsX11(&'static str, usize),
     /// Prints this after its prompt line, as a program would.
     Prints(&'static str),
     /// The same, bytes that need not be UTF-8: a server in another
@@ -35,6 +38,8 @@ pub enum FakeBehavior {
     /// Ends as a shell does when a line of `exit` is typed, or when the
     /// server logs it out (`TMOUT`): exited with 0, its run over.
     Exits,
+    /// Forwards X11 to `:0`, which two programs then find no X server at.
+    X11Unreachable,
 }
 
 /// What lrzsz's `rz` prints first: its greeting, then ZRINIT.
@@ -54,9 +59,11 @@ pub struct FakeTerminalFactory {
     /// The commands run beside the shell, in order.
     pub exec_commands: Arc<Mutex<Vec<String>>>,
     /// How the commands the AI assistant starts beside the shell end, one
-    /// after another; with none left the requests are dropped.
+    /// after another; with none left, a sidebar tool's slow command prints
+    /// the next of `exec_outputs`, and without those the requests are dropped.
     pub background_outcomes: Arc<Mutex<std::collections::VecDeque<Result<ExecOutcome, String>>>>,
-    /// The commands the AI assistant started beside the shell, in order.
+    /// The commands started beside the shell out of the tools' line, by the
+    /// AI assistant or a slow one of a tool's, in order.
     pub background_commands: Arc<Mutex<Vec<String>>>,
     /// The SFTP channels opened beside the shell, by the run (1 for the
     /// first connection, 2 after one reconnect…) that opened each.
@@ -157,6 +164,13 @@ impl FakeTerminalFactory {
             .concat()
     }
 
+    pub fn reports_x11(display: &'static str, programs: usize) -> Self {
+        Self {
+            behavior: FakeBehavior::ReportsX11(display, programs),
+            ..Self::default()
+        }
+    }
+
     pub fn reports_latency(latency: Latency) -> Self {
         Self {
             behavior: FakeBehavior::ReportsLatency(latency),
@@ -216,6 +230,25 @@ pub struct FakeTerminalTransport {
     pub data: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
+impl FakeTerminalTransport {
+    /// Notes a tool's `command`, and gives what it prints.
+    fn next_output(&self, command: &str) -> Option<String> {
+        self.exec_commands
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(command.to_owned());
+        let mut outputs = self
+            .exec_outputs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if outputs.len() > 1 {
+            outputs.pop_front()
+        } else {
+            outputs.front().cloned()
+        }
+    }
+}
+
 impl TerminalTransport for FakeTerminalTransport {
     fn run(
         self: Box<Self>,
@@ -244,8 +277,35 @@ impl TerminalTransport for FakeTerminalTransport {
             }
         }
         events.send_blocking(TerminalTransportEvent::Started)?;
+        if matches!(self.behavior, FakeBehavior::X11Unreachable) {
+            use shellrs::connection::{LogEntry, LogEvent};
+            let mut told = vec![LogEvent::X11Forwarding {
+                display: ":0".into(),
+            }];
+            for port in [50001, 50002] {
+                told.push(LogEvent::X11Channel {
+                    from: format!("127.0.0.1:{port}"),
+                });
+                told.push(LogEvent::X11DisplayUnreachable {
+                    display: ":0".into(),
+                    error: "Connection refused".into(),
+                });
+            }
+            for event in told {
+                events.send_blocking(TerminalTransportEvent::Log(LogEntry {
+                    at: std::time::SystemTime::now(),
+                    jump_host: None,
+                    event,
+                }))?;
+            }
+        }
         if let FakeBehavior::ReportsOs(os) = self.behavior {
             events.send_blocking(TerminalTransportEvent::HostOsDetected(os))?;
+        }
+        if let FakeBehavior::ReportsX11(display, programs) = self.behavior {
+            events.send_blocking(TerminalTransportEvent::X11(X11Status::new(
+                display, programs,
+            )))?;
         }
         if let FakeBehavior::ReportsLatency(latency) = self.behavior {
             events.send_blocking(TerminalTransportEvent::Latency(latency))?;
@@ -325,20 +385,7 @@ impl TerminalTransport for FakeTerminalTransport {
                         .push(size);
                 }
                 TerminalTransportCommand::Exec(request) => {
-                    self.exec_commands
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner())
-                        .push(request.command.clone());
-                    let mut outputs = self
-                        .exec_outputs
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner());
-                    let output = if outputs.len() > 1 {
-                        outputs.pop_front()
-                    } else {
-                        outputs.front().cloned()
-                    };
-                    if let Some(output) = output {
+                    if let Some(output) = self.next_output(&request.command) {
                         let _ = request.reply.send(Ok(output.into_bytes()));
                     }
                 }
@@ -368,6 +415,18 @@ impl TerminalTransport for FakeTerminalTransport {
                         let _ = request.reply.send(outcome.map(|outcome| {
                             BackgroundCommand::new(move |_, _| Box::pin(async move { Ok(outcome) }))
                         }));
+                    } else if let Some(output) = self.next_output(&request.command) {
+                        let _ = request.reply.send(Ok(BackgroundCommand::new(|limits, _| {
+                            Box::pin(async move {
+                                let mut stdout = KeptBytes::new(limits);
+                                stdout.push(output.as_bytes());
+                                Ok(ExecOutcome {
+                                    stdout,
+                                    stderr: KeptBytes::new(limits),
+                                    end: ExecEnd::Exited(None),
+                                })
+                            })
+                        })));
                     }
                 }
                 TerminalTransportCommand::SendBreak => {

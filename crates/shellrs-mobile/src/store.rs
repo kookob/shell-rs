@@ -1,4 +1,4 @@
-//! The saved hosts, groups and credentials: the hosts core's data
+//! The saved hosts, groups, credentials and snippets: the hosts core's data
 //! (`HostData`), held in memory and written through to the database in the
 //! data folder, the desktop's own format.
 //!
@@ -72,8 +72,16 @@ pub enum ChangeKind {
     DeleteCredential,
     /// The list of recent connections.
     Recent,
+    NewSnippet,
+    SaveSnippet,
+    DeleteSnippet,
+    NewSnippetCategory,
+    SaveSnippetCategory,
+    DeleteSnippetCategory,
     /// What the app does not edit, such as the desktop's bookmarks and
-    /// snippets, which sync brings along.
+    /// port forwards, which sync brings along, and what has no words of
+    /// its own, such as AI 助手's model services and the file 历史命令
+    /// reads.
     Other,
 }
 
@@ -89,7 +97,7 @@ pub enum SecretProblem {
 }
 
 /// Why a call to the store failed: nothing changed.
-#[derive(Debug, uniffi::Error)]
+#[derive(Debug, PartialEq, Eq, uniffi::Error)]
 pub enum StoreError {
     /// No such host, group or credential, or no longer.
     NotFound,
@@ -132,6 +140,20 @@ pub enum StoreError {
     AiProvider {
         problem: crate::assistant::AiProviderProblem,
     },
+    /// A snippet needs a name.
+    SnippetName,
+    /// A snippet needs a command.
+    SnippetCommand,
+    /// A snippet category needs a name.
+    SnippetCategoryName,
+    /// Another category beside it has the name.
+    SnippetCategoryNameTaken,
+    /// The category a snippet or a category goes in is gone.
+    SnippetCategoryNotFound,
+    /// A category cannot go into itself or a category in it.
+    SnippetCategoryIntoItself,
+    /// Not a history file 历史命令 reads.
+    HistoryFile,
     /// The core is gone.
     Closed,
     /// What should never happen: a bug in ShellRS.
@@ -766,8 +788,9 @@ pub(crate) fn checked_host(
         draft.user = Default::default();
     }
     // Nor have they the one-time codes the desktop fills in, what its
-    // terminal types once logged in, or 允许旧算法: an edit keeps them as
-    // they were, while the host stays SSH.
+    // terminal types once logged in, 允许旧算法, or 启用 X11 转发 (a phone
+    // has no X server): an edit keeps them as they were, while the host
+    // stays SSH.
     draft.totp = old
         .filter(|_| draft.protocol.is_ssh())
         .and_then(|old| old.totp.clone());
@@ -781,6 +804,9 @@ pub(crate) fn checked_host(
     draft.shell_only = old
         .filter(|_| draft.protocol.is_ssh())
         .is_some_and(|old| old.shell_only);
+    draft.x11_forwarding = old
+        .filter(|_| draft.protocol.is_ssh())
+        .is_some_and(|old| old.x11_forwarding);
     // Nor a Telnet host's login rules, what Backspace sends, how long
     // pasting waits, the terminal's 编码格式 or what it sends once idle.
     draft.login_rules = old
@@ -1038,6 +1064,14 @@ impl From<Change> for ChangeKind {
             Change::SaveCredential => Self::SaveCredential,
             Change::DeleteCredential => Self::DeleteCredential,
             Change::Recent => Self::Recent,
+            Change::NewSnippet => Self::NewSnippet,
+            Change::SaveSnippet => Self::SaveSnippet,
+            Change::DeleteSnippet => Self::DeleteSnippet,
+            Change::NewSnippetCategory => Self::NewSnippetCategory,
+            Change::SaveSnippetCategory => Self::SaveSnippetCategory,
+            Change::DeleteSnippetCategory => Self::DeleteSnippetCategory,
+            // A drag on the desktop; the apps do not move snippets.
+            Change::MoveSnippetNode => Self::Other,
             Change::AddBookmark
             | Change::DeleteBookmark
             | Change::BookmarkOrder
@@ -1051,13 +1085,6 @@ impl From<Change> for ChangeKind {
             | Change::StatusShown
             | Change::HistoryFile
             | Change::LegacyServer
-            | Change::NewSnippet
-            | Change::SaveSnippet
-            | Change::DeleteSnippet
-            | Change::NewSnippetCategory
-            | Change::SaveSnippetCategory
-            | Change::DeleteSnippetCategory
-            | Change::MoveSnippetNode
             | Change::NewTerminalGroup
             | Change::SaveTerminalGroup
             | Change::DeleteTerminalGroup
@@ -1168,6 +1195,18 @@ mod tests {
         assert!(!alone(None, draft()));
         let telnet = HostDraft::telnet("switch", "10.0.0.5", 23, None);
         assert!(!alone(Some(switch), telnet));
+    }
+
+    #[test]
+    fn an_edit_on_the_phone_keeps_x11_forwarding() {
+        let mut data = HostData::empty();
+        let draft = || HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None);
+        let web = data.insert_unnotified(draft().with_x11_forwarding(true));
+        let forwarding = |id, draft| checked_host(&data, id, draft).unwrap().x11_forwarding;
+        assert!(forwarding(Some(web), draft()));
+        assert!(!forwarding(None, draft()));
+        let telnet = HostDraft::telnet("web", "10.0.0.1", 23, None);
+        assert!(!forwarding(Some(web), telnet));
     }
 
     #[test]

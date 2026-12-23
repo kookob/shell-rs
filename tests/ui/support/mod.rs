@@ -47,12 +47,12 @@ pub use shellrs::sftp::{
     UploadRequest,
 };
 pub use shellrs::terminal::{
-    BackgroundCommand, ExecOutcome, FixedLocalTerminalTransportProvider,
+    BackgroundCommand, ExecEnd, ExecOutcome, FixedLocalTerminalTransportProvider,
     FixedRemoteTerminalTransportProvider, FixedSerialTerminalTransportProvider,
-    FixedTelnetTerminalTransportProvider, LocalShell, LocalTerminalId, RemoteTerminalId,
+    FixedTelnetTerminalTransportProvider, KeptBytes, LocalShell, LocalTerminalId, RemoteTerminalId,
     RemoteTerminalTransportProvider, SftpChannel, SharedTerminalTransportFactory, TerminalFont,
     TerminalLifecycle, TerminalSize, TerminalTransport, TerminalTransportCommand,
-    TerminalTransportEvent, TerminalTransportFactory,
+    TerminalTransportEvent, TerminalTransportFactory, X11Status,
 };
 pub use shellrs::update::{
     Channel, InstallKind, Installer, Relaunch, Release, Staged, TrustedKeys, Unsupported,

@@ -366,9 +366,14 @@ fn terminal_themes_follow_the_appearance_and_a_card_chooses_one(cx: &mut TestApp
     set_appearance(Appearance::Light, cx);
     assert_eq!(in_effect(cx), "shellrs-light");
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
-    // 外观 is the first category; its second group holds both columns.
+    // 外观 is the first category; its third group holds both columns,
+    // below 常规 and 标题栏功能, under the fold: the group's entry in the left
+    // column scrolls to it.
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-0", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-0-2", cx)
     });
     in_frame(cx, handle, |window, cx| {
         assert_eq!(
@@ -380,21 +385,6 @@ fn terminal_themes_follow_the_appearance_and_a_card_chooses_one(cx: &mut TestApp
             Some(true)
         );
         assert_eq!(window.find(card(light)).checked(), Some(false));
-        // The cards come below 外观 › 常规, under the fold since 紧凑模式.
-        let page = window.find("settings").bounds();
-        window.dispatch_event(
-            gpui_kit::ScrollEvent {
-                position: point(page.right() - px(6.), page.top() + px(60.)),
-                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-200.))),
-                modifiers: gpui_kit::Modifiers::default(),
-                touch_phase: gpui_kit::TouchPhase::Moved,
-                source: gpui_kit::ScrollSource::Pointer,
-            }
-            .to_platform_input(),
-            cx,
-        );
-    });
-    in_frame(cx, handle, |window, cx| {
         window.click(card(light), cx);
     });
     cx.update(|cx| {
@@ -404,12 +394,16 @@ fn terminal_themes_follow_the_appearance_and_a_card_chooses_one(cx: &mut TestApp
         )
     });
     // The light column is the one in effect, so the terminals change now.
-    // The app stays neutral until 界面跟随主题 is on.
+    // The app stays neutral until 界面跟随主题 is on; the code's colors (the
+    // editor's) are the theme's either way (issue #231).
     assert_eq!(in_effect(cx), light.key());
     let neutral = |cx: &mut TestAppContext| {
         cx.update(|cx| {
-            let name = cx.theme().theme_name().clone();
-            name == "Default Light" || name == "ShellRS Dark"
+            let theme = cx.theme();
+            let name = theme.theme_name().clone();
+            let code = theme.highlight_theme.style.editor_background;
+            (name.starts_with("Default Light") || name.starts_with("ShellRS Dark"))
+                && code.is_some_and(|code| code.to_rgb() != theme.background.to_rgb())
         })
     };
     assert!(neutral(cx));
@@ -425,18 +419,18 @@ fn terminal_themes_follow_the_appearance_and_a_card_chooses_one(cx: &mut TestApp
     cx.update(|cx| assert_eq!(settings.read(cx).settings().terminal_theme.dark, dark.key()));
     assert_eq!(in_effect(cx), light.key());
 
-    // 主题 is the second group, the switch its first item.
+    // 主题 is the third group, the switch its first item.
     let switch = |window: &mut gpui_kit::Window, cx: &mut App| {
         window
             .within("settings")
-            .within("group-1")
+            .within("group-2")
             .within("item-0")
             .click("check", cx)
     };
     in_frame(cx, handle, |window, cx| {
         let on = window
             .within("settings")
-            .within("group-1")
+            .within("group-2")
             .within("item-0")
             .find("check")
             .checked();
@@ -508,16 +502,10 @@ fn a_dark_theme_can_be_chosen_for_the_light_appearance(cx: &mut TestAppContext) 
             cx,
         );
     };
-    // The cards below the fold, then the light column to its end, where
-    // the dark themes are.
+    // The cards below the fold, by the group's entry in the left column,
+    // then the light column to its end, where the dark themes are.
     in_frame(cx, handle, |window, cx| {
-        let page = window.find("settings").bounds();
-        scroll(
-            window,
-            point(page.right() - px(6.), page.top() + px(60.)),
-            -200.,
-            cx,
-        );
+        window.within("settings").click("0-0-2", cx)
     });
     in_frame(cx, handle, |window, cx| {
         assert_eq!(
@@ -545,7 +533,8 @@ fn a_dark_theme_can_be_chosen_for_the_light_appearance(cx: &mut TestAppContext) 
         );
     });
 
-    // Following the theme, the app stays light: Nord is the terminals'.
+    // Following the theme, the app stays light: Nord is the terminals', and
+    // the editors' (issue #231).
     cx.update(|cx| {
         settings.update(cx, |settings, cx| {
             settings.update(|settings| settings.terminal_theme.app_follows = true, cx)
@@ -553,9 +542,13 @@ fn a_dark_theme_can_be_chosen_for_the_light_appearance(cx: &mut TestAppContext) 
     });
     cx.run_until_parked();
     assert_eq!(in_effect(cx), "nord");
+    let nord = shellrs::terminal::TerminalTheme::find("nord").unwrap();
     cx.update(|cx| {
-        assert!(!cx.theme().is_dark());
-        assert_eq!(cx.theme().theme_name().as_ref(), "Default Light");
+        let theme = cx.theme();
+        assert!(!theme.is_dark());
+        assert!(theme.theme_name().starts_with("Default Light"));
+        let editor = theme.highlight_theme.style.editor_background.unwrap();
+        assert_eq!(editor.to_rgb(), nord.background().to_rgb());
     });
 }
 
@@ -658,7 +651,7 @@ fn a_background_image_is_chosen_for_one_appearance(cx: &mut TestAppContext) {
     in_frame(cx, handle, |window, cx| {
         window
             .within("settings")
-            .within("group-3")
+            .within("group-4")
             .within("item-0")
             .click("check", cx)
     });

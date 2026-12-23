@@ -116,8 +116,8 @@ Task {
 
 ## Saved hosts
 
-`core.store()` holds the hosts, groups and credentials, the same as the
-desktop's and synced with it. Serial hosts stay on the computer they were
+`core.store()` holds the hosts, groups, credentials and 命令片段, the same
+as the desktop's and synced with it. Serial hosts stay on the computer they were
 made on and never show here; Telnet hosts do, but connect only on the
 desktop for now (`connectHost` fails with `notSsh`). So do hosts whose route
 is a proxy command (`HostRoute.proxyCommand`, OpenSSH's `ProxyCommand`): a
@@ -157,6 +157,94 @@ phone runs no other programs, so connecting fails with the route failure
   does, for what the app reads on its own (`exec`) rather than a terminal
   the user opened: the host does not go to the front of the recent ones,
   and its mark is not asked again.
+
+## 命令片段
+
+`store.snippets()` and `store.snippetCategories()` are the desktop's
+命令片段, in the same database and synced with it: categories nest as host
+groups do. Both come in the desktop's order (`snippetCategories` as its
+tree lists them, each followed by those in it; `snippets` the top's first,
+then each category's), so the app only groups them.
+
+- **Editing** is the desktop's forms': `addSnippet` / `updateSnippet` take a
+  name, a command of one line or several (tidied as the desktop tidies it),
+  a category and `runOnClick`; categories take a name and a parent, unique
+  beside each other. What is wrong comes as `StoreError`
+  (`snippetName`, `snippetCategoryNameTaken`, …), nothing changed. A new
+  one goes last; an edited one keeps its place. The order itself is set by
+  dragging on the desktop, which the apps do not do.
+- **Deleting a category** deletes those in it and every snippet in them:
+  `snippetsInCategory` says how many first.
+- **Typing one in** is the app's: on the terminal's line in place of what
+  is typed there, and with `runOnClick` run, as the desktop's terminal does.
+
+## 历史命令
+
+The commands a host's shell (bash, zsh or fish) kept, read as the
+desktop's 历史命令 reads them (`crates/shellrs-monitor`'s `history`): run
+`historyCommand(picked:)` with `Connection.exec` and hand what it printed
+to `parseHistory`. It gives the history, each command once and the newest
+first, the file it read and every history file the host has; `missing`
+when there is none the login can read, `unsupported` with no `sh`.
+
+- **The file to read.** When the host has several, the user may pick one:
+  `store.setHistoryFile(host:file:)` keeps it with the host and syncs it,
+  as the desktop does; `store.historyFile(host:)` is the one to pass to
+  `historyCommand`. Only files a reading found are taken (`historyFile`
+  otherwise); one no longer there reads as if none were picked.
+- **Long files** are read for their last `historyLimit()` bytes:
+  `truncated` says older commands are left out.
+
+## tmux, 系统服务, 进程管理
+
+The desktop's tools of those names, with its commands
+(`crates/shellrs-monitor`'s `tmux`, `services` and `processes`): each runs
+one with `Connection.exec` and hands what it printed to its parser.
+
+- **tmux.** `tmuxCommand()` and `parseTmux`: the sessions, the one the
+  terminal is in (`current`) and its tmux `client`. With no client the
+  terminal is attached by typing `tmuxAttachTyped` or `tmuxNewTyped` into
+  it, then reading again a moment later; with one, what is typed goes to
+  the program in the pane, so run `tmuxSwitchCommand` or `tmuxNewCommand`
+  beside the shell. `isTmuxName` checks a name before it is used.
+- **系统服务.** `servicesCommand()` and `parseServices`: each service with
+  what its state allows (`commands`, `bootCommand`), then
+  `serviceControlCommand`. `serviceStatusCommand` and
+  `parseServiceStatus` read one in full, `serviceLogCommand` its journal.
+- **进程管理.** `processesCommand()` and a `ProcessReader` for each
+  connection: the CPU shares come with its second reading. `details` has
+  the rest of a process, `commandLineCommand` its command line,
+  `endProcessCommand` ends it.
+- **Why not.** What a command that changes something printed goes to
+  `tmuxRefusal`, `serviceRefusal` or `endProcessRefusal`: nothing when it
+  did it, else a `HostRefusal`. A command is `nil` for a name or an id that
+  is not one. Ask before stopping, restarting or ending anything.
+
+## Docker, 网络连接, GPU/NPU
+
+The desktop's tools of those names too (`crates/shellrs-monitor`'s
+`docker`, `connections` and `gpu`), run and read the same way.
+
+- **Docker.** `dockerCommand()` and `parseDocker`: the containers by compose
+  project, the ones of none (`standalone`), the volumes, images and
+  networks with what uses each. `dockerControlCommand` starts, stops and
+  restarts, a project's containers all in one command;
+  `dockerRemoveCommand` removes what is not `up` or is `Unused`, never by
+  force. Run both with `Connection.execWithin` and the seconds
+  `dockerPatienceSeconds` gives: stopping can take ten seconds a container,
+  and `exec` waits no longer than that. One that times out may still be
+  under way: say so rather than that it failed. What either printed goes to `dockerRefusal`.
+  `dockerInspectCommand` and `parseDockerDetails` read one in full, in
+  sections whose headings and labels the app words; `dockerLogsCommand`
+  its last 200 lines.
+- **网络连接.** `connectionsCommand()` and `parseConnections`: the sockets
+  with the processes the login may see (`owners`). A search looks in
+  `search`, and in the app's own word for the state. The counts are of all
+  of them, though a reading lists no more than `connectionsLimit()`.
+- **GPU/NPU.** `gpuCommand()` and `parseGpu`, every few seconds while it
+  shows; nothing for a host without the tools. Stop reading when
+  `timedOut` says so, until the user asks. `endProcessCommand` ends a
+  process here too.
 
 ## Sync
 

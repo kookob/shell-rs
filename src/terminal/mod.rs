@@ -45,9 +45,9 @@ pub use directory_setup::{
     install_command as directory_install_command, installed as directory_installed,
     parse_check as parse_directory_check,
 };
-pub use engine::{TerminalCell, TerminalEngine, TerminalEvent, TerminalSnapshot};
+pub use engine::{TerminalCell, TerminalEngine, TerminalEvent, TerminalSnapshot, X11Trouble};
 pub(crate) use environment::strip_launcher_vars;
-pub use exec::{ExecTarget, exec_answer, exec_output};
+pub use exec::{ExecTarget, Waited, exec_answer, exec_output, wait_for_command};
 pub use font::{
     DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, FONT_SIZE_RANGE, LINE_HEIGHT_RANGE, TerminalFont,
     TerminalFontPreview, is_font_installed, monospace_font_families,
@@ -68,7 +68,7 @@ pub use local_terminal_panel::{LocalTerminalPanel, LocalTerminalPanelEvent, Save
 pub use login_commands::typing_on_login;
 pub use model::{
     ClickAction, LocalTerminalId, RemoteTerminalId, TerminalCursorStyle, TerminalInteraction,
-    TerminalLifecycle, TerminalSize, TerminalStatus,
+    TerminalLifecycle, TerminalSize, TerminalStatus, X11Status,
 };
 pub use notices::TerminalNotice;
 pub use plain_text::TerminalText;
